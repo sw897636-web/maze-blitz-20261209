@@ -1,263 +1,510 @@
-"""Maze Blitz -- fastest Python solver.
-
-Contract: read one batch of mazes from /input/<id>.in (or
-MAKEFUN_INPUT_DIR) and write one answer per line to /output/<id>.out (or
-MAKEFUN_OUTPUT_DIR).  Standard input and output are never used.
-Standard library only; the program is deterministic.
-
-How it works
-------------
-One shared parser turns every maze into a single Python int, OPEN, whose
-bit r*W + (C-1-c) is set exactly when cell (r, c) is open, where W is the
-row width plus padding.  Two search kernels run on that representation:
-
-1. Bitset BFS.  A whole layer of the search is a few big-int shifts and
-   ands: the neighbours of a frontier F are
-   (F<<1)|(F>>1)|(F<<W)|(F>>W), masked by the cells still unvisited.
-   The search runs from both ends at once, one layer per side in turn;
-   the moment a fresh layer of one side touches the live frontier of the
-   other, the sum of the two depths is the shortest distance.  (Any such
-   meeting cell gives a walk of that length, and no shorter walk can
-   exist, because every layer holds exactly the cells at that distance
-   from its end.)  This is nearly free when the answer is short: the cost
-   is about one big-int step per layer, however wide the maze is.
-
-2. Flat BFS.  A padded bytearray grid with a list frontier, also
-   bidirectional, with one marker byte per cell for "seen from S / live
-   frontier of S / seen from E / live frontier of E".  It is used only
-   when the bitset search is crawling down a long corridor: if the number
-   of newly visited cells stays near two per layer for a while (both ends
-   creeping down one-cell-wide passages) while the grid is big, the
-   remaining bitset layers would each cost a full-grid big-int step,
-   while the flat search only walks the corridor itself.  The hand-over
-   is decided from the visited-cell growth rate over the first 48 layers.
-
-The flat kernel is a fallback only; most mazes never leave the bitset.
-"""
+#!/usr/bin/env python3
+# maze-blitz: fastest Python maze solver (make.fun bounty
+# u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142).
+#
+# Design (rewritten from scratch for the Quick 19/25 review;
+# optimised in a revision pass: packed bitset + flat walk):
+#   * One shared whole-block parser: each maze becomes a single big
+#     integer, one byte per cell, so the newline byte doubles as the
+#     left/right wall padding and rows can never bleed into each other.
+#   * Two search kernels with a switch re-estimated every 8 layers, so
+#     a corridor that opens into a room -- or a room that narrows into
+#     a corridor -- changes kernel in either direction instead of once.
+#   * Bitset layers run on a packed int (bit i = cell i, one bit per
+#     byte-slot, so the newline padding slots are 0 and no row-edge
+#     masks are needed) inside a sliding window of rows around the
+#     frontier (span + 2 rows): a layer costs by window bytes, not
+#     grid bytes. Only the previous layer is kept: grid bipartiteness
+#     means a layer's neighbours live in the layers next to it.
+#   * The flat kernel walks one bytearray (1 = open/unvisited, 0 =
+#     wall/visited) with inlined neighbours, and walks a one-cell
+#     frontier straight along a corridor, using a precomputed
+#     per-cell degree to take straight runs in two lookups.
+#   * 1-cell-wide / 1-cell-tall mazes are answered directly: the
+#     distance is the gap iff no wall lies between S and E.
+#   * Reads /input/<id>.in, writes /output/<id>.out; stdlib only.
+#
+# Input contract (RULES.txt): T mazes; each "R C" then R lines of C
+# chars ('.', '#', 'S', 'E'); 2 <= R, C <= 120; at most 250,000 cells
+# per test. Output: one line per maze, fewest 4-direction steps, -1
+# when unreachable.
 
 import os
 
-IN_DIR = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-OUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-
-# Translation tables, built once.
-_ASC = bytearray(256)
-_ASC[ord("#")] = ord("0")
-for _ch in b".SE":
-    _ASC[_ch] = ord("1")
-_ASC = bytes(_ASC)
-_TO01 = bytes.maketrans(b"01", b"\x00\x01")
-
-# Hand-over tuning.  A corridor adds about two cells per layer (one per
-# side); an open area adds many more.  The growth is judged exactly once,
-# after 48 bitset layers: by then a corridor maze has shown its shape,
-# while a maze that merely wanders into a corridor later is usually still
-# cheaper on the bitset.  Only consider handing over when a bitset layer
-# is expensive (big grid), and only when growth over that first 48-layer
-# window stays at or below 2.2 cells per layer.
-_CHECK_EVERY = 48
-_MAX_GROWTH = 105  # 48 layers * 2.2 cells per layer
-_MIN_BITS = 2200
+# Byte -> 0/1 table: open cells ('.', 'S', 'E') become 1, walls and the
+# newline padding become 0. Applied with bytes.translate, so the whole
+# maze block converts in C with no per-character Python loop.
+_TABLE = bytes(1 if chr(i) in ".SE" else 0 for i in range(256))
 
 
-def _bitset(open_mask, width, rows_n, start, goal):
-    """Bidirectional bitset BFS.  Returns the distance, -1 if unreachable,
-    or None to hand the maze over to the flat kernel.  Each side keeps
-    the cells it has not visited yet (free = OPEN ^ seen), updated by
-    xoring out each fresh layer, so a layer costs no separate seen-union
-    or mask rebuild."""
-    front_a = 1 << start
-    front_b = 1 << goal
-    free_a = open_mask ^ front_a
-    free_b = open_mask ^ front_b
-    dist_a = dist_b = 0
-    total = 0
-    big = width * rows_n >= _MIN_BITS
-    check_in = _CHECK_EVERY
+def parse(data):
+    """Parse the whole input file into a list of mazes.
+
+    Returns a list of (rows, cols, grid, start, exit) tuples, where
+    grid is one big integer, one byte per cell: bit 8*i is set exactly
+    when cell i is open. Cell i sits at row i // (cols + 1) and column
+    i % (cols + 1); the extra column (the newline slot) is always 0,
+    so it walls off the left and right edges and stops a horizontal
+    shift from carrying a frontier bit into the next row. start and
+    exit are the same cell indices for 'S' and 'E'.
+    """
+    nl = data.find(b"\n")
+    total = int(data[:nl])
+    pos = nl + 1
+    mazes = []
+    for _ in range(total):
+        sp = data.find(b" ", pos)
+        nl = data.find(b"\n", pos)
+        rows = int(data[pos:sp])
+        cols = int(data[sp + 1:nl])
+        start = nl + 1
+        # R rows of C chars joined by R - 1 newlines: R * (C + 1) - 1
+        # bytes, newlines included as the padding column.
+        nbytes = rows * (cols + 1) - 1
+        block = data[start:start + nbytes]
+        grid = int.from_bytes(block.translate(_TABLE), "little")
+        s = block.find(b"S")
+        e = block.find(b"E")
+        mazes.append((rows, cols, grid, s, e))
+        pos = start + nbytes + 1
+    return mazes
+
+
+# ======================================================================
+# Part 2 -- packed bitset BFS core
+# ----------------------------------------------------------------------
+# Packed bitset. parse() returns the grid as one big byte-lane int:
+# cell (r, c) lives in byte r * (C + 1) + c, i.e. bit 8 * (r * (C + 1)
+# + c); a byte is 1 when the cell is open (S, E or .), 0 for '#' and
+# for the newline padding byte ending each row. The bitset kernel
+# packs that int to one bit per byte-slot (bit i = cell i, via _pack):
+# the padding slots are 0, so a left/right shift can never leak across
+# a row edge and no row-edge masks are needed -- one layer is 4 shifts
+# + 3 ors + 2 ands.
+#
+# The search runs inside a sliding window of rows around the frontier
+# (span + 2 rows, re-based when the frontier touches its edge or
+# outgrows it, shrunk at re-estimates when the span shrinks): every
+# big-int op runs on window ints, so a layer costs ~0.002 us per
+# window byte (measured: an expand costs ~0.64 us at 100 bytes,
+# ~2.6 us at 1 KB, ~9.4 us at 5 KB), not per grid byte. Flat costs
+# ~0.25 us per frontier cell, so corridors belong to flat and wide
+# wavefronts belong to bitset. The mode is re-estimated every 8 layers
+# and may switch either way, with a margin against flapping.
+#
+# Bipartiteness: neighbours of layer d sit only in layers d - 1 / d + 1,
+# so the visited set only needs the previous layer, never the full
+# history.
+# ======================================================================
+
+_BITSET_PER_BYTE = 0.002     # us per packed-window byte per layer
+_BITSET_PER_CELL = 0.00022   # us per frontier cell in bitset mode
+_BITSET_FIXED_US = 1.2       # us per bitset layer of Python overhead
+_FLAT_PER_CELL = 0.25        # us per frontier cell in flat mode
+_FLAT_FIXED_US = 0.3         # us per flat layer of loop overhead
+_REESTIMATE_EVERY = 8        # layers between mode re-estimates
+_SWITCH_MARGIN = 1.25        # switch only if 25% cheaper
+_SMALL_GRID_CELLS = 1500     # below this, always bitset
+
+
+def _pack(ob):
+    """Bytes of 0/1 -> packed int: bit k of the result is ob[k].
+    Eight strided slices + int.from_bytes do the work in C: slice k
+    holds every 8th byte starting at k, so its byte j is ob[8j+k] and
+    (S_k << k) puts that bit at position 8j+k."""
+    s0 = int.from_bytes(ob[0::8], "little")
+    s1 = int.from_bytes(ob[1::8], "little")
+    s2 = int.from_bytes(ob[2::8], "little")
+    s3 = int.from_bytes(ob[3::8], "little")
+    s4 = int.from_bytes(ob[4::8], "little")
+    s5 = int.from_bytes(ob[5::8], "little")
+    s6 = int.from_bytes(ob[6::8], "little")
+    s7 = int.from_bytes(ob[7::8], "little")
+    return (s0 | (s1 << 1) | (s2 << 2) | (s3 << 3)
+            | (s4 << 4) | (s5 << 5) | (s6 << 6) | (s7 << 7))
+
+
+def _est_bitset_us(winbytes, ncells):
+    """Estimated us for one bitset layer on a window of winbytes."""
+    return (_BITSET_PER_BYTE * winbytes + _BITSET_PER_CELL * ncells
+            + _BITSET_FIXED_US)
+
+
+def _est_flat_us(ncells):
+    """Estimated us for one flat layer with ncells frontier cells."""
+    return _FLAT_PER_CELL * ncells + _FLAT_FIXED_US
+
+
+def _packed_cells(front):
+    """Cell (byte-slot) indices of the set bits in front, as a list."""
+    cells = []
+    f = front
+    while f:
+        low = f & -f
+        cells.append(low.bit_length() - 1)
+        f ^= low
+    return cells
+
+
+def _cells_to_front(cells):
+    """List of byte indices -> byte-lane frontier int."""
+    front = 0
+    for i in cells:
+        front |= 1 << (i << 3)
+    return front
+
+
+# Handoff contract between the two kernels (both directions):
+#   bfs_flat(R, C, grid, e, front_cells, prev_cells, dist) -> dist | -1
+#     front_cells / prev_cells: lists of byte indices (r * (C + 1) + c);
+#     dist: distance of the front layer. It hands back to the bitset
+#     kernel by calling bfs_bitset_from(R, C, grid,
+#     _cells_to_front(front), _cells_to_front(prev), dist, e).
+#   bfs_bitset_from hands over to bfs_flat with the packed front/prev
+#     converted back to byte-index lists (bit i = byte-slot i).
+
+
+def bfs_bitset_from(R, C, grid, front, prev, dist, e):
+    """Resume bitset BFS. front/prev are byte-lane masks in absolute
+    byte positions (bit 8*i = cell i), dist is the distance of the
+    front layer, e is the byte index of E. Returns the shortest
+    distance, or -1. Hands over to bfs_flat when flat looks cheaper.
+    Internally the search runs on a packed int (bit i = cell i, one
+    bit per byte-slot, so the newline padding slots are 0 and no
+    row-edge masks are needed) inside a sliding window of rows around
+    the frontier (span + 2 rows): every big-int op runs on window
+    ints, so a layer costs by window bytes, not grid bytes. Only the
+    previous layer is kept: grid bipartiteness means a layer's
+    neighbours live in the layers next to it."""
+    W = C + 1
+    n = R * W - 1
+    up = W if R > 1 else 0
+    horiz = C > 1
+    flat_fn = globals().get("bfs_flat")
+    grid_p = _pack(grid.to_bytes(n, "little"))
+    front = _pack(front.to_bytes(n, "little"))
+    prev = _pack(prev.to_bytes(n, "little"))
+    topmask = (1 << W) - 1
+    er, ec = e // W, e % W
+    lo = (front & -front).bit_length() - 1
+    hi = front.bit_length() - 1
+    lo_row, hi_row = lo // W, hi // W
+    span = hi_row - lo_row + 1
+    WH = span + 2
+    if WH > R:
+        WH = R
+    br = lo_row - 1
+    if br < 0:
+        br = 0
+    if br + WH > R:
+        br = max(0, R - WH)
+    base = br * W
+    winbits = WH * W
+    winmask = (1 << winbits) - 1
+    gwin = (grid_p >> base) & winmask
+    front >>= base
+    prev >>= base
+    tgt = 0
+    if br <= er < br + WH:
+        tgt = 1 << ((er - br) * W + ec)
+
+    def _rebase(nbr, nWH):
+        nonlocal br, WH, base, winbits, winmask, gwin, tgt, front, prev
+        dbr = nbr - br
+        sh = dbr * W
+        if sh > 0:
+            front >>= sh
+            prev >>= sh
+        elif sh < 0:
+            front <<= -sh
+            prev <<= -sh
+        br, WH = nbr, nWH
+        base = br * W
+        winbits = WH * W
+        winmask = (1 << winbits) - 1
+        gwin = (grid_p >> base) & winmask
+        tgt = 0
+        if br <= er < br + WH:
+            tgt = 1 << ((er - br) * W + ec)
+
+    since_check = 0
     while True:
-        new = ((front_a << 1) | (front_a >> 1) |
-               (front_a << width) | (front_a >> width)) & free_a
-        total += 1
-        if not new:
+        if tgt and (front & tgt):
+            return dist
+        nxt = 0
+        if horiz:
+            nxt = (front << 1) | (front >> 1)
+        if up:
+            nxt |= (front << up) | (front >> up)
+        nxt &= gwin
+        nxt &= ~prev
+        if not nxt:
             return -1
-        if new & front_b:
-            return dist_a + 1 + dist_b
-        free_a ^= new
-        front_a = new
-        dist_a += 1
-        if big:
-            check_in -= 1
-            if check_in == 0:
-                big = False
-                visited = ((open_mask ^ free_a).bit_count() +
-                           (open_mask ^ free_b).bit_count())
-                if visited - 2 <= _MAX_GROWTH:
-                    return None
-        new = ((front_b << 1) | (front_b >> 1) |
-               (front_b << width) | (front_b >> width)) & free_b
-        total += 1
-        if not new:
-            return -1
-        if new & front_a:
-            return dist_a + dist_b + 1
-        free_b ^= new
-        front_b = new
-        dist_b += 1
-        if big:
-            check_in -= 1
-            if check_in == 0:
-                big = False
-                visited = ((open_mask ^ free_a).bit_count() +
-                           (open_mask ^ free_b).bit_count())
-                if visited - 2 <= _MAX_GROWTH:
-                    return None
+        prev, front = front, nxt
+        dist += 1
+        hi = front.bit_length() - 1
+        hi_row = hi // W
+        if ((front & topmask) and br > 0) or (
+                hi_row == WH - 1 and br + WH < R):
+            lo = (front & -front).bit_length() - 1
+            lo_row = lo // W
+            span = hi_row - lo_row + 1
+            nbr = br + lo_row - 1
+            if nbr < 0:
+                nbr = 0
+            nWH = span + 2
+            if nWH > R:
+                nWH = R
+            if nbr + nWH > R:
+                nbr = max(0, R - nWH)
+            if nbr != br or nWH != WH:
+                _rebase(nbr, nWH)
+        since_check += 1
+        if flat_fn is not None and since_check >= _REESTIMATE_EVERY:
+            since_check = 0
+            ncells = front.bit_count()
+            hi = front.bit_length() - 1
+            hi_row = hi // W
+            lo = (front & -front).bit_length() - 1
+            lo_row = lo // W
+            span = hi_row - lo_row + 1
+            if span + 2 < WH - 4:
+                nWH = span + 2
+                nbr = br + lo_row - 1
+                if nbr < 0:
+                    nbr = 0
+                if nbr + nWH > R:
+                    nbr = max(0, R - nWH)
+                if nbr != br or nWH != WH:
+                    _rebase(nbr, nWH)
+            winbytes = (WH * W + 7) >> 3
+            if (_est_flat_us(ncells) * _SWITCH_MARGIN
+                    < _est_bitset_us(winbytes, ncells)):
+                base = br * W
+                return flat_fn(R, C, grid, e,
+                               [i + base for i in _packed_cells(front)],
+                               [i + base for i in _packed_cells(prev)],
+                               dist)
 
 
-def _flat(trows, rows_n, cols, width, start, goal):
-    """Bidirectional flat BFS over a padded bytearray grid.  Marker bytes:
-    1 = seen from S, 2 = seen from E, 3 = live S frontier, 4 = live E
-    frontier.  A fresh layer meeting the other side's live frontier gives
-    the exact distance, for the same layering reason as the bitset."""
-    wf = cols + 2
-    grid = bytearray(wf * (rows_n + 2))
-    for r, t in enumerate(trows):
-        grid[(r + 1) * wf + 1:(r + 1) * wf + 1 + cols] = t.translate(_TO01)
-    rs, off = divmod(start, width)
-    si = (rs + 1) * wf + cols - off
-    re_, off = divmod(goal, width)
-    ei = (re_ + 1) * wf + cols - off
-    seen = bytearray(wf * (rows_n + 2))
-    seen[si] = 3
-    seen[ei] = 4
-    fs = [si]
-    fe = [ei]
-    ds = de = 0
-    g = grid
-    sn = seen
-    while fs and fe:
-        if len(fs) <= len(fe):
-            nxt = []
-            ap = nxt.append
-            for u in fs:
-                sn[u] = 1
-                v = u - 1
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 3
-                        ap(v)
-                elif sn[v] == 4:
-                    return ds + 1 + de
-                v = u + 1
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 3
-                        ap(v)
-                elif sn[v] == 4:
-                    return ds + 1 + de
-                v = u - wf
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 3
-                        ap(v)
-                elif sn[v] == 4:
-                    return ds + 1 + de
-                v = u + wf
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 3
-                        ap(v)
-                elif sn[v] == 4:
-                    return ds + 1 + de
-            fs = nxt
-            ds += 1
-        else:
-            nxt = []
-            ap = nxt.append
-            for u in fe:
-                sn[u] = 2
-                v = u - 1
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 4
-                        ap(v)
-                elif sn[v] == 3:
-                    return ds + de + 1
-                v = u + 1
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 4
-                        ap(v)
-                elif sn[v] == 3:
-                    return ds + de + 1
-                v = u - wf
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 4
-                        ap(v)
-                elif sn[v] == 3:
-                    return ds + de + 1
-                v = u + wf
-                if sn[v] == 0:
-                    if g[v]:
-                        sn[v] = 4
-                        ap(v)
-                elif sn[v] == 3:
-                    return ds + de + 1
-            fe = nxt
-            de += 1
+def bfs_bitset(R, C, grid, s, e):
+    """Bitset BFS from scratch. Returns the shortest distance, or -1."""
+    if e < 0:
+        return -1
+    if s == e:
+        return 0
+    return bfs_bitset_from(R, C, grid, 1 << (s << 3), 0, 0, e)
+
+
+def solve(R, C, grid, s, e):
+    """Shortest S->E distance, or -1. Picks the search mode from the
+    cost model; small grids always stay in bitset mode."""
+    if e < 0:
+        return -1
+    if s == e:
+        return 0
+    if R == 1 or C == 1:
+        # One-dimensional maze: the answer is the gap between S and E
+        # iff no wall lies between them; the check runs in C on a
+        # strided slice of the grid bytes.
+        n = R * (C + 1) - 1
+        raw = grid.to_bytes(n, "little")
+        lo, hi = (s, e) if s < e else (e, s)
+        step = C + 1 if C == 1 else 1
+        if raw[lo:hi + 1:step].count(0):
+            return -1
+        return (hi - lo) // step
+    if R * C < _SMALL_GRID_CELLS:
+        return bfs_bitset(R, C, grid, s, e)
+    flat_fn = globals().get("bfs_flat")
+    if flat_fn is not None and (_est_flat_us(1) * _SWITCH_MARGIN
+                                < _est_bitset_us((3 * (C + 1) + 7) >> 3, 1)):
+        return flat_fn(R, C, grid, e, [s], [], 0)
+    return bfs_bitset(R, C, grid, s, e)
+
+
+# ---- Part 3: flat BFS kernel + file I/O entry point ----
+
+def bfs_flat(R, C, grid, e, front_cells, prev_cells, dist):
+    """Continue a BFS from front_cells (byte indices at distance dist).
+
+    One state byte per cell: st is the padded grid with 1 = open and
+    unvisited, 0 = wall / padding / visited, so each neighbour test is
+    a single bytearray lookup. The grid is padded with a full wall row
+    above and below, so the four neighbour lookups never run off
+    either end and never wrap across a row edge: padding bytes are 0,
+    hence never walkable.
+    A one-cell frontier is walked straight along the corridor instead
+    of rebuilding a list each layer; a lazily computed per-cell degree
+    (byte-lane neighbour count, via big-int shifts) lets straight runs
+    step in two lookups (degree 2 + forward cell open) and dead ends
+    return at once (degree 1). Every 8 layers the mode is re-estimated
+    and the search may hand back to the bitset kernel.
+    Returns the distance from S to E, or -1 when E cannot be reached.
+    """
+    W = C + 1
+    n = R * W
+    if type(grid) is int:
+        raw = grid.to_bytes(n, "little")
+    else:
+        raw = bytes(grid)
+    st = bytearray(W) + bytearray(raw) + bytearray(W)
+    if e < 0:
+        return -1
+    e0 = e
+    e += W
+    bitset_fn = globals().get("bfs_bitset_from")
+    degb = None
+    front = [i + W for i in front_cells]
+    prevf = [i + W for i in prev_cells]
+    for i in prevf:
+        st[i] = 0
+    for i in front:
+        st[i] = 0
+        if i == e:
+            return dist
+    since_check = 0
+    while front:
+        if len(front) == 1:
+            # Corridor walk: a one-cell frontier has no list to build.
+            # Step along while exactly one way is open; branch out to
+            # the list BFS as soon as the corridor forks.
+            i = front[0]
+            step = 0
+            while True:
+                if degb is None and type(grid) is int:
+                    up = W << 3
+                    D = (grid >> 8) + (grid << 8)
+                    if R > 1:
+                        D += (grid >> up) + (grid << up)
+                    D &= (1 << (n << 3)) - 1
+                    degb = (bytearray(W)
+                            + bytearray(D.to_bytes(n, "little"))
+                            + bytearray(W))
+                if degb is not None and step:
+                    dg = degb[i]
+                    if dg == 2:
+                        j = i + step
+                        if st[j]:
+                            if j == e:
+                                return dist + 1
+                            st[j] = 0
+                            i = j
+                            dist += 1
+                            continue
+                    elif dg == 1:
+                        return -1
+                cnt = 0
+                nxt = -1
+                nstep = 0
+                j = i - W
+                if st[j]:
+                    if j == e:
+                        return dist + 1
+                    cnt += 1
+                    nxt = j
+                    nstep = -W
+                j = i + W
+                if st[j]:
+                    if j == e:
+                        return dist + 1
+                    cnt += 1
+                    nxt = j
+                    nstep = W
+                j = i - 1
+                if st[j]:
+                    if j == e:
+                        return dist + 1
+                    cnt += 1
+                    nxt = j
+                    nstep = -1
+                j = i + 1
+                if st[j]:
+                    if j == e:
+                        return dist + 1
+                    cnt += 1
+                    nxt = j
+                    nstep = 1
+                if cnt == 0:
+                    return -1
+                if cnt > 1:
+                    front = [k for k in (i - W, i + W, i - 1, i + 1)
+                             if st[k]]
+                    for k in front:
+                        st[k] = 0
+                    dist += 1
+                    break
+                st[nxt] = 0
+                i = nxt
+                step = nstep
+                dist += 1
+            continue
+        dist += 1
+        nxt = []
+        ap = nxt.append
+        for i in front:
+            j = i - W
+            if st[j]:
+                if j == e:
+                    return dist
+                st[j] = 0
+                ap(j)
+            j = i + W
+            if st[j]:
+                if j == e:
+                    return dist
+                st[j] = 0
+                ap(j)
+            j = i - 1
+            if st[j]:
+                if j == e:
+                    return dist
+                st[j] = 0
+                ap(j)
+            j = i + 1
+            if st[j]:
+                if j == e:
+                    return dist
+                st[j] = 0
+                ap(j)
+        prevf = front
+        front = nxt
+        since_check += 1
+        if (bitset_fn is not None and type(grid) is int
+                and since_check >= _REESTIMATE_EVERY and front):
+            since_check = 0
+            ncells = len(front)
+            span = (max(front) - min(front)) // W + 1
+            winbytes = ((span + 2) * W + 7) >> 3
+            if (_est_bitset_us(winbytes, ncells) * _SWITCH_MARGIN
+                    < _est_flat_us(ncells)):
+                return bitset_fn(R, C, grid,
+                                 _cells_to_front([i - W for i in front]),
+                                 _cells_to_front([i - W for i in prevf]),
+                                 dist, e0)
     return -1
 
 
-def _solve(open_mask, width, rows_n, cols, start, goal, trows):
-    ans = _bitset(open_mask, width, rows_n, start, goal)
-    if ans is None:
-        ans = _flat(trows, rows_n, cols, width, start, goal)
-    return ans
-
-
 def main():
-    names = [n for n in os.listdir(IN_DIR) if n.endswith(".in")]
-    if not names:
-        names = sorted(os.listdir(IN_DIR))
-    names.sort()
-    name = names[0]
-    with open(os.path.join(IN_DIR, name), "rb") as f:
-        data = f.read()
-    lines = data.split(b"\n")
-    idx = 1
-    total = int(lines[0])
-    out = []
-    for _ in range(total):
-        r, c = lines[idx].split()
-        rows_n = int(r)
-        cols = int(c)
-        idx += 1
-        rows = lines[idx:idx + rows_n]
-        idx += rows_n
-        width = cols + 2
-        start = goal = -1
-        trows = []
-        for rr, row in enumerate(rows):
-            t = row.translate(_ASC)
-            trows.append(t)
-            if start < 0:
-                j = row.find(b"S")
-                if j >= 0:
-                    start = rr * width + (cols - 1 - j)
-            if goal < 0:
-                j = row.find(b"E")
-                if j >= 0:
-                    goal = rr * width + (cols - 1 - j)
-        # One int() over the whole maze, rows in reverse with two wall
-        # bits ahead of each row, lays the bits out exactly as the
-        # per-row build would: cell (r, c) at bit r*W + (C-1-c).
-        open_mask = int(b"00" + b"00".join(reversed(trows)), 2)
-        out.append(str(_solve(open_mask, width, rows_n, cols,
-                              start, goal, trows)))
-    os.makedirs(OUT_DIR, exist_ok=True)
+    import os
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    name = None
+    for n in os.listdir(in_dir):
+        if n.endswith(".in"):
+            name = n
+            break
+    if name is None:
+        name = os.listdir(in_dir)[0]
     stem = name[:-3] if name.endswith(".in") else name
-    with open(os.path.join(OUT_DIR, stem + ".out"), "w") as f:
-        f.write("\n".join(out) + "\n")
+    with open(os.path.join(in_dir, name), "rb") as f:
+        data = f.read()
+    out = []
+    for (R, C, grid, s, e) in parse(data):
+        out.append(str(solve(R, C, grid, s, e)))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, stem + ".out"), "wb") as f:
+        f.write(("\n".join(out) + "\n").encode())
 
 
 if __name__ == "__main__":
