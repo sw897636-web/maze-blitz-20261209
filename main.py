@@ -105,6 +105,14 @@ _FLAT_FIXED_US = 0.3         # us per flat layer of loop overhead
 _REESTIMATE_EVERY = 8        # layers between mode re-estimates
 _SWITCH_MARGIN = 1.25        # switch only if 25% cheaper
 _SMALL_GRID_CELLS = 1500     # below this, always bitset
+_MIN_SWITCH_CELLS = 4        # flat->bitset can never pay below this:
+                             # bitset costs >= _BITSET_FIXED_US (1.2us)
+                             # x margin (1.25) = 1.5us, flat costs
+                             # 0.25 * n + 0.3, which exceeds 1.5us only
+                             # for n >= 5, so re-estimates with n <= 4
+                             # are pure overhead -- skip them.
+_NON2 = bytes(0 if v == 2 else 1 for v in range(256))
+_ZEROS = b"\x00" * 262144    # longer than any single row/column run
 
 
 def _pack(ob):
@@ -122,6 +130,22 @@ def _pack(ob):
     s7 = int.from_bytes(ob[7::8], "little")
     return (s0 | (s1 << 1) | (s2 << 2) | (s3 << 3)
             | (s4 << 4) | (s5 << 5) | (s6 << 6) | (s7 << 7))
+
+
+_pack_memo = [None, None]  # [grid int, packed grid]: handovers re-enter
+                            # bfs_bitset_from for the same maze, so the
+                            # full-grid pack is reused instead of redone.
+
+
+def _pack_grid(grid, n):
+    """Pack the byte-lane grid int, reusing the last pack for the
+    same grid object (handovers revisit the same maze)."""
+    if _pack_memo[0] is grid:
+        return _pack_memo[1]
+    gp = _pack(grid.to_bytes(n, "little"))
+    _pack_memo[0] = grid
+    _pack_memo[1] = gp
+    return gp
 
 
 def _est_bitset_us(winbytes, ncells):
@@ -154,6 +178,185 @@ def _cells_to_front(cells):
     return front
 
 
+def _band_jump(st, W, front, e):
+    """Advance a small diagonal frontier several layers at once.
+
+    front is a list of padded cell indices forming a diagonal: rows
+    consecutive, columns in arithmetic progression with step +1 or
+    -1 (a wavefront crossing a straight band of that width). Returns
+    (K, eoff, new_front, new_prev) or None. K layers are jumped (the
+    cells are marked visited in st); new_front / new_prev are the
+    diagonal at the new layer and the layer before it (the handover
+    needs the true previous layer). eoff is the distance from the
+    current layer to E when E lies in the jumped stretch, else None.
+    The jump stops at the first wall in any band row and at the first
+    open cell in the wall rows above/below the band (a branch or
+    turn): the front is advanced exactly to that column, so the next
+    list layer expands the branch. Returns None when the frontier is
+    not a diagonal or the run is too short to be worth jumping.
+    """
+    n = len(front)
+    if n < 2 or n > 4:
+        return None
+    srt = sorted(front)
+    r0 = srt[0] // W
+    c_prev = srt[0] % W
+    step_c = None
+    for j in range(1, n):
+        r = srt[j] // W
+        c = srt[j] % W
+        if r != r0 + j:
+            return None
+        d = c - c_prev
+        if step_c is None:
+            step_c = d
+            if d not in (1, -1):
+                return None
+        elif d != step_c:
+            return None
+        c_prev = c
+    direc = -step_c
+    cols = [srt[j] % W for j in range(n)]
+    K = None
+    for j in range(n):
+        r = r0 + j
+        c = cols[j]
+        base = r * W
+        if direc == 1:
+            q = st.find(0, base + c + 1, base + W)
+            kk = (q - base - c - 1) if q >= 0 else (W - c - 1)
+        else:
+            q = st.rfind(0, base, base + c)
+            kk = (c - q - 1) if q >= 0 else c
+        if K is None or kk < K:
+            K = kk
+    if K is None:
+        return None
+    for adj, wrow in ((0, r0 - 1), (n - 1, r0 + n)):
+        c = cols[adj]
+        base = wrow * W
+        if direc == 1:
+            a = base + c
+            b = base + min(W, c + K + 1)
+            q = st.find(1, a, b)
+            if q >= 0:
+                lim = q - base - c
+                if lim < K:
+                    K = lim
+        else:
+            a = base + max(0, c - K)
+            b = base + c + 1
+            q = st.rfind(1, a, b)
+            if q >= 0:
+                lim = c - (q - base)
+                if lim < K:
+                    K = lim
+    er = e // W
+    ec = e % W
+    for j in range(n):
+        if er == r0 + j:
+            off = direc * (ec - cols[j])
+            if 0 <= off <= K:
+                return K, off, None, None
+    if K < 2:
+        return None
+    for j in range(n):
+        r = r0 + j
+        c = cols[j]
+        base = r * W
+        if direc == 1:
+            st[base + c + 1:base + c + K + 1] = _ZEROS[:K]
+        else:
+            st[base + c - K:base + c] = _ZEROS[:K]
+    new_front = [(r0 + j) * W + cols[j] + direc * K
+                 for j in range(n)]
+    new_prev = [(r0 + j) * W + cols[j] + direc * (K - 1)
+                for j in range(n)]
+    return K, None, new_front, new_prev
+
+
+def _corridor_jump(st, degb, W, i, step, e):
+    """Advance a one-cell frontier along a straight corridor run.
+
+    The caller stands on cell i (visited) with degb[i] == 2, moving
+    in direction step, so i has no side neighbours: the only way on
+    is i + step. Returns (k, eoff): k cells of run lie ahead and have
+    been marked visited in st (k == 0 when the run is too short to be
+    worth jumping); eoff is the distance from i to E when E lies in
+    the run, else None. The run stops at the first cell whose degree
+    is not 2 (branch / dead end) or that is already visited / a wall,
+    so every jumped cell is forced (degree 2, unvisited) and E cannot
+    hide beside the run: a degree-2 cell has no side neighbours, and
+    a branch, dead end or E cell stops the run first. Both stops are
+    found with C-level scans (bytes.translate + find), and the run is
+    marked visited with one slice assignment, so a whole straight
+    stretch costs ~1us instead of one Python step per cell.
+    """
+    if step == 1 or step == -1:
+        r = i // W
+        lo = r * W
+        hi = lo + W
+        if step == 1:
+            seg = degb[i + 1:hi]
+            p = seg.translate(_NON2).find(1)
+            bad = hi if p < 0 else i + 1 + p
+            q = st.find(0, i + 1, hi)
+            if q >= 0 and q < bad:
+                bad = q
+            k = bad - i - 1
+            if e // W == r and i < e < bad:
+                return k, e - i
+            if k < 4:
+                return 0, None
+            st[i + 1:bad] = _ZEROS[:k]
+            return k, None
+        seg = degb[lo:i]
+        p = seg[::-1].translate(_NON2).find(1)
+        bad = lo - 1 if p < 0 else i - 1 - p
+        q = st.rfind(0, lo, i)
+        if q >= 0 and q > bad:
+            bad = q
+        k = i - bad - 1
+        if e // W == r and bad < e < i:
+            return k, i - e
+        if k < 4:
+            return 0, None
+        st[bad + 1:i] = _ZEROS[:k]
+        return k, None
+    c = i % W
+    col_d = degb[c::W]
+    col_s = st[c::W]
+    row = i // W
+    nrows = len(col_d)
+    if step == W:
+        seg = col_d[row + 1:]
+        p = seg.translate(_NON2).find(1)
+        bad = nrows if p < 0 else row + 1 + p
+        q = col_s.find(0, row + 1)
+        if q >= 0 and q < bad:
+            bad = q
+        k = bad - row - 1
+        if e % W == c and row < e // W < bad:
+            return k, e // W - row
+        if k < 4:
+            return 0, None
+        st[i + W:i + (k + 1) * W:W] = _ZEROS[:k]
+        return k, None
+    seg = col_d[:row]
+    p = seg[::-1].translate(_NON2).find(1)
+    bad = -1 if p < 0 else row - 1 - p
+    q = col_s.rfind(0, 0, row)
+    if q >= 0 and q > bad:
+        bad = q
+    k = row - bad - 1
+    if e % W == c and bad < e // W < row:
+        return k, row - e // W
+    if k < 4:
+        return 0, None
+    st[i - k * W:i:W] = _ZEROS[:k]
+    return k, None
+
+
 # Handoff contract between the two kernels (both directions):
 #   bfs_flat(R, C, grid, e, front_cells, prev_cells, dist) -> dist | -1
 #     front_cells / prev_cells: lists of byte indices (r * (C + 1) + c);
@@ -181,7 +384,7 @@ def bfs_bitset_from(R, C, grid, front, prev, dist, e):
     up = W if R > 1 else 0
     horiz = C > 1
     flat_fn = globals().get("bfs_flat")
-    grid_p = _pack(grid.to_bytes(n, "little"))
+    grid_p = _pack_grid(grid, n)
     front = _pack(front.to_bytes(n, "little"))
     prev = _pack(prev.to_bytes(n, "little"))
     topmask = (1 << W) - 1
@@ -364,11 +567,14 @@ def bfs_flat(R, C, grid, e, front_cells, prev_cells, dist):
         if i == e:
             return dist
     since_check = 0
+    nf = len(front)
     while front:
-        if len(front) == 1:
+        if nf == 1:
             # Corridor walk: a one-cell frontier has no list to build.
             # Step along while exactly one way is open; branch out to
-            # the list BFS as soon as the corridor forks.
+            # the list BFS as soon as the corridor forks. A straight
+            # stretch is jumped in one C-level scan (_corridor_jump)
+            # instead of one Python step per cell.
             i = front[0]
             step = 0
             while True:
@@ -381,19 +587,6 @@ def bfs_flat(R, C, grid, e, front_cells, prev_cells, dist):
                     degb = (bytearray(W)
                             + bytearray(D.to_bytes(n, "little"))
                             + bytearray(W))
-                if degb is not None and step:
-                    dg = degb[i]
-                    if dg == 2:
-                        j = i + step
-                        if st[j]:
-                            if j == e:
-                                return dist + 1
-                            st[j] = 0
-                            i = j
-                            dist += 1
-                            continue
-                    elif dg == 1:
-                        return -1
                 cnt = 0
                 nxt = -1
                 nstep = 0
@@ -433,12 +626,51 @@ def bfs_flat(R, C, grid, e, front_cells, prev_cells, dist):
                     for k in front:
                         st[k] = 0
                     dist += 1
+                    nf = len(front)
                     break
                 st[nxt] = 0
                 i = nxt
                 step = nstep
                 dist += 1
+                if degb is not None and degb[i] == 2:
+                    k, eoff = _corridor_jump(st, degb, W, i, step, e)
+                    if eoff is not None:
+                        return dist + eoff
+                    if k:
+                        i += k * step
+                        dist += k
+                    while True:
+                        dg = degb[i]
+                        if dg != 2:
+                            break
+                        j = i + step
+                        if not st[j]:
+                            break
+                        if j == e:
+                            return dist + 1
+                        st[j] = 0
+                        i = j
+                        dist += 1
+                    if degb[i] == 1:
+                        return -1
             continue
+        if 2 <= nf <= 4 and since_check % 4 == 0:
+            # Throttled: a jump attempt costs ~2us of detection and
+            # scans, so trying on every layer would tax narrow
+            # passages that never jump; every 4th layer still catches
+            # a long band within a few layers of its entry.
+            res = _band_jump(st, W, front, e)
+            if res is not None:
+                K, eoff, nf_cells, pv_cells = res
+                if eoff is not None:
+                    return dist + eoff
+                if K:
+                    front = nf_cells
+                    prevf = pv_cells
+                    dist += K
+                    since_check += K
+                    nf = len(front)
+                    continue
         dist += 1
         nxt = []
         ap = nxt.append
@@ -469,11 +701,13 @@ def bfs_flat(R, C, grid, e, front_cells, prev_cells, dist):
                 ap(j)
         prevf = front
         front = nxt
+        nf = len(front)
         since_check += 1
-        if (bitset_fn is not None and type(grid) is int
-                and since_check >= _REESTIMATE_EVERY and front):
+        if (bitset_fn is not None and type(grid) is int and front
+                and nf > _MIN_SWITCH_CELLS
+                and since_check >= _REESTIMATE_EVERY):
             since_check = 0
-            ncells = len(front)
+            ncells = nf
             span = (max(front) - min(front)) // W + 1
             winbytes = ((span + 2) * W + 7) >> 3
             if (_est_bitset_us(winbytes, ncells) * _SWITCH_MARGIN
